@@ -261,7 +261,7 @@ async function runVideo(job, info, dir) {
 
   const dl = step(job, 'download');
   dl.start();
-  await downloadVideo(info.url, videoPath, (p) => dl.progress(p));
+  await downloadVideo(info.url, videoPath, { onProgress: (p) => dl.progress(p), onDetail: (t) => dl.detail(t) });
   dl.done();
 
   const video = { path: 'video.mp4', name: `${base}.mp4` };
@@ -303,13 +303,93 @@ const VIDEO_FORMATS = [
   'b',
 ];
 const RETRYABLE_DOWNLOAD = /HTTP Error (403|429|5\d\d)|timed out|Connection reset|Requested format is not available/i;
+// Age-restricted posts ("may not be comfortable for some audiences") are only served to
+// logged-in accounts: yt-dlp then needs the TikTok session of the user's browser.
+const LOGIN_REQUIRED = /Log in for access|login required|--cookies-from-browser/i;
+const LOGIN_MESSAGE =
+  'Cette vidéo est réservée aux comptes TikTok connectés (contenu sensible). Connecte-toi à tiktok.com dans Chrome ' +
+  '(ou Firefox, Brave, Edge), puis réessaie : Transporter utilisera cette session. Si macOS demande l\'accès au ' +
+  'trousseau, clique sur « Toujours autoriser ».';
+// macOS hides Safari's cookies from apps without Full Disk Access.
+const SAFARI_BLOCKED = /Operation not permitted.*Safari|Safari.*Operation not permitted/is;
+const SAFARI_MESSAGE =
+  ' Ta session Safari, elle, est protégée par macOS : pour l\'utiliser, ajoute Node.js dans Réglages Système → ' +
+  'Confidentialité et sécurité → Accès complet au disque.';
+// A cookies.txt exported from the browser (Netscape format), used before any browser.
+const COOKIES_FILE = path.resolve(process.env.TRANSPORTER_COOKIES_FILE || 'cookies.txt');
 
-async function downloadVideo(url, dest, onProgress) {
+// Browsers yt-dlp can read cookies from, with the folder that tells us they're installed.
+const APP_SUPPORT = path.join(os.homedir(), 'Library', 'Application Support');
+const COOKIE_BROWSERS = [
+  ['chrome', 'Google/Chrome'],
+  ['firefox', 'Firefox'],
+  ['brave', 'BraveSoftware/Brave-Browser'],
+  ['edge', 'Microsoft Edge'],
+  ['vivaldi', 'Vivaldi'],
+  ['opera', 'com.operasoftware.Opera'],
+  ['chromium', 'Chromium'],
+];
+const BROWSER_NAMES = { chrome: 'Chrome', firefox: 'Firefox', brave: 'Brave', edge: 'Edge', vivaldi: 'Vivaldi', opera: 'Opera', chromium: 'Chromium', safari: 'Safari' };
+// The browser whose session worked last, tried first next time.
+let cookieBrowser = null;
+
+// Each source is the yt-dlp arguments that pass a TikTok session, and a name to show.
+async function cookieSources() {
+  const file = (await exists(COOKIES_FILE)) ? [{ args: ['--cookies', COOKIES_FILE], name: path.basename(COOKIES_FILE) }] : [];
+  return [...file, ...(await cookieBrowsers()).map((b) => ({
+    args: ['--cookies-from-browser', b],
+    name: BROWSER_NAMES[b.split(':')[0]] || b,
+    browser: b,
+  }))];
+}
+
+async function cookieBrowsers() {
+  // TRANSPORTER_COOKIES_BROWSER=firefox (or "chrome:Profile 1") forces one browser.
+  if (process.env.TRANSPORTER_COOKIES_BROWSER) return [process.env.TRANSPORTER_COOKIES_BROWSER];
+  const found = [];
+  for (const [name, dir] of COOKIE_BROWSERS) {
+    if (await exists(path.join(APP_SUPPORT, dir))) found.push(name);
+  }
+  // Safari last: reading its cookies needs Full Disk Access, which the server rarely has.
+  found.push('safari');
+  return cookieBrowser ? [cookieBrowser, ...found.filter((b) => b !== cookieBrowser)] : found;
+}
+
+const errorText = (err) => `${err.message} ${err.output || ''}`;
+
+async function downloadVideo(url, dest, { onProgress, onDetail } = {}) {
+  try {
+    return await downloadVideoWith([], url, dest, onProgress);
+  } catch (err) {
+    if (!LOGIN_REQUIRED.test(errorText(err))) throw err;
+    let lastError = err;
+    let safariBlocked = false;
+    for (const source of await cookieSources()) {
+      onDetail?.(`Vidéo réservée aux comptes connectés : lecture de ta session TikTok (${source.name})…`);
+      try {
+        await downloadVideoWith(source.args, url, dest, onProgress);
+        if (source.browser) cookieBrowser = source.browser;
+        onDetail?.(null);
+        return;
+      } catch (e) {
+        lastError = e;
+        // Cookies worked but TikTok's CDN refuses, or the network is down: another browser won't help.
+        if (e.refused || isNetworkError(e)) throw e;
+        if (SAFARI_BLOCKED.test(errorText(e))) safariBlocked = true;
+        console.warn(`[download] session TikTok (${source.name}) inutilisable :`, e.message);
+      }
+    }
+    throw new Error(LOGIN_MESSAGE + (safariBlocked ? SAFARI_MESSAGE : ''), { cause: lastError });
+  }
+}
+
+async function downloadVideoWith(extraArgs, url, dest, onProgress) {
   let lastError;
   for (const [i, format] of VIDEO_FORMATS.entries()) {
     try {
       await fs.rm(dest, { force: true });
       await exec(BIN.ytdlp, [
+        ...extraArgs,
         '-f', format,
         '--no-playlist', '--no-part', '--newline',
         '--progress-template', 'download:%(progress._percent_str)s',
@@ -323,14 +403,14 @@ async function downloadVideo(url, dest, onProgress) {
     } catch (err) {
       lastError = err;
       // A private or deleted video won't come back with another format.
-      if (!RETRYABLE_DOWNLOAD.test(`${err.message} ${err.output || ''}`)) throw err;
+      if (!RETRYABLE_DOWNLOAD.test(errorText(err))) throw err;
       console.warn(`[download] essai ${i + 1}/${VIDEO_FORMATS.length} refusé par TikTok :`, err.message);
       await new Promise((r) => setTimeout(r, 1500));
     }
   }
-  throw new Error(
-    'TikTok refuse de servir cette vidéo pour le moment (essayé sur plusieurs serveurs). Réessaie dans quelques minutes.',
-    { cause: lastError },
+  throw Object.assign(
+    new Error('TikTok refuse de servir cette vidéo pour le moment (essayé sur plusieurs serveurs). Réessaie dans quelques minutes.', { cause: lastError }),
+    { refused: true },
   );
 }
 

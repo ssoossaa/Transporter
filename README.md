@@ -103,6 +103,19 @@ permet de les reconnaître sans ouvrir chaque post, et de donner leur vraie URL 
 | `API_PORT` | `3001` |
 | `OCR_BIN` | `bin/transporter-ocr` |
 | `DATA_DIR` | `data` (les fichiers générés, un dossier par lien) |
+| `TRANSPORTER_COOKIES_BROWSER` | auto (navigateur dont lire la session TikTok : `chrome`, `firefox`, `safari`, `chrome:Profile 1`…) |
+| `TRANSPORTER_COOKIES_FILE` | `cookies.txt` |
+
+## Vidéos réservées aux comptes connectés
+
+Certaines vidéos (« This post may not be comfortable for some audiences ») ne sont servies qu'aux comptes TikTok
+connectés. Pour celles-là seulement, Transporter réutilise ta session TikTok, qui ne quitte pas ton Mac :
+
+1. un fichier `cookies.txt` à la racine du projet (format Netscape, exporté de ton navigateur), s'il existe ;
+2. sinon la session de Chrome, Firefox, Brave, Edge, Vivaldi, Opera ou Chromium (le premier où tu es connecté à
+   tiktok.com). Pour Chrome et ses dérivés, macOS demande l'accès au trousseau : « Toujours autoriser » ;
+3. en dernier Safari, qui ne marche que si Node.js a l'« Accès complet au disque » (Réglages Système →
+   Confidentialité et sécurité).
 
 ## Si TikTok casse le téléchargement
 
